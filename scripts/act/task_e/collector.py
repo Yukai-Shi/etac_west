@@ -1,4 +1,4 @@
-"""Single-episode demo collection and success checking for Task E."""
+"""Task E 单条轨迹采集和成功判定。"""
 
 import numpy as np
 import torch
@@ -86,9 +86,9 @@ def collect_one_demo(
     rng:         np.random.Generator,
     camera=None,
 ) -> dict | None:
-    """Run one full episode and return recorded data, or None on early termination.
+    """采集一条完整 episode；提前终止则返回 None。
 
-    Returns a dict with keys:
+    返回字段：
       qpos    (T, 8)        absolute joint positions
       qvel    (T, 8)        joint velocities
       ee_pos  (T, 3)        end-effector position (world frame)
@@ -107,25 +107,30 @@ def collect_one_demo(
 
     ee_home = torch.tensor([[RETRACT_POS_X, RETRACT_POS_Y, CARRY_Z]],
                             dtype=torch.float32, device=device)
-    eq_home = torch.tensor([DEFAULT_PLACE_QUAT_W], dtype=torch.float32, device=device)
+    eq_home_default = torch.tensor([DEFAULT_PLACE_QUAT_W], dtype=torch.float32, device=device)
     g_open  = torch.tensor([GRIPPER_OPEN_POS], dtype=torch.float32, device=device)
 
     robot.update(dt=env.unwrapped.physics_dt)
     ik_ctrl.reset()
 
-    # Warm-up: drive arm to HOME position (not recorded)
-    for _ in range(WARMUP_STEPS):
-        _step_to(env, robot, ik_ctrl, arm_ids, gripper_ids,
-                 ee_home, eq_home, g_open, default_jpos)
-
-    # Pre-compute grasp quaternions from actual object orientations after reset
+    # 根据 reset 后的真实物体姿态，提前算好每个物体的抓取四元数。
     sm = PickPlaceStateMachine(pick_objects, device)
     for obj_idx in pick_objects:
         obj_quat = env.unwrapped.scene.rigid_objects[f"object_{obj_idx}"] \
                        .data.root_state_w[0, 3:7]
         sm.set_grasp_quat(obj_idx, obj_quat)
 
-    # Settle
+    # 录制开始前就把末端摆成第一个物体的抓取姿态。
+    # 这样视频一开始就是正确 top-down 姿态，后续抓取阶段只改位置，不再中途转腕。
+    first_grasp_quat = sm.grasp_quat_for(pick_objects[0])
+    eq_home = first_grasp_quat.unsqueeze(0) if first_grasp_quat is not None else eq_home_default
+
+    # 预热：先把机械臂移动到 HOME 位，不记录。
+    for _ in range(WARMUP_STEPS):
+        _step_to(env, robot, ik_ctrl, arm_ids, gripper_ids,
+                 ee_home, eq_home, g_open, default_jpos)
+
+    # 再稳定一小段时间，减少刚 reset 后的抖动，并继续保持同一个抓取姿态。
     for _ in range(SETTLE_STEPS):
         _step_to(env, robot, ik_ctrl, arm_ids, gripper_ids,
                  ee_home, eq_home, g_open, default_jpos)
@@ -150,7 +155,7 @@ def collect_one_demo(
         full_target[:, gripper_ids] = gripper_target
         env_action = (full_target - default_jpos) / ACTION_SCALE
 
-        # Record BEFORE stepping (obs at time t, action at time t)
+        # step 前记录：obs/action 都对应当前 t。
         qpos_buf.append(robot.data.joint_pos[0].cpu().numpy())
         qvel_buf.append(robot.data.joint_vel[0].cpu().numpy())
         ee_pos_buf.append(ik_ctrl.ee_pos_w[0].cpu().numpy())
@@ -184,7 +189,7 @@ def collect_one_demo(
 
 def _step_to(env, robot, ik_ctrl, arm_ids, gripper_ids,
              ee_pos, ee_quat, gripper_target, default_jpos):
-    """Single IK step toward a target pose (utility used during warm-up/settle)."""
+    """朝一个目标姿态走一步，用于预热和稳定阶段。"""
     arm_des = ik_ctrl.compute(ee_pos, ee_quat)
     tgt = robot.data.joint_pos.clone()
     tgt[:, arm_ids]     = arm_des

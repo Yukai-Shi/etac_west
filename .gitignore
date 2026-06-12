@@ -67,6 +67,12 @@ _build
 
 # Pre-Trained Checkpoints
 /.pretrained_checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+**/exported/*
+**/checkpoints/*
 
 # Teleop Recorded Dataset
 /datasets/
@@ -80,4 +86,3 @@ tests/
 # TacSL sensor
 **/tactile_record/*
 **/gelsight_r15_data/*
-

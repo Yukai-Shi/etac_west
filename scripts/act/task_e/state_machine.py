@@ -1,11 +1,15 @@
-"""Pick-place state machine and grasp-quaternion solver for Task E."""
+"""Task E 抓取-放置状态机和抓取姿态计算。"""
 
 import torch
 from isaaclab.utils.math import matrix_from_quat, quat_from_matrix
 
 from .config import (
     STEPS, STATE_ORDER,
-    CARRY_Z, PLACE_HEIGHT,
+    CARRY_Z, PLACE_HEIGHT, PRE_GRASP_CLEARANCE,
+    OBJECT_GRASP_Z_OFFSET, OBJECT_GRASP_XY_OFFSET,
+    OBJECT_CARRY_Z, OBJECT_DESCEND_ALIGN_Z, OBJECT_PLACE_HEIGHT, OBJECT_PLACE_XY_OFFSET,
+    OBJECT_STEPS, OBJECT_PRE_GRASP_ALIGN_QUAT,
+    OBJECT_FORCE_DEFAULT_QUAT_STATES, OBJECT_YAW_ONLY_GRASP_QUAT,
     RETRACT_POS_X, RETRACT_POS_Y,
     GRASP_Z_OFFSET,
     BASKET_CENTER_X, BASKET_CENTER_Y,
@@ -14,17 +18,10 @@ from .config import (
 
 
 def _build_grasp_matrix(long_axis: torch.Tensor, grip_z: torch.Tensor) -> torch.Tensor:
-    """Build a right-handed gripper rotation matrix given the object's long axis.
+    """根据物体长轴构造右手系夹爪姿态矩阵。
 
-    The Piper gripper jaw opens along its LOCAL Y axis, so local Y must be
-    perpendicular to the object's long axis.
-
-    Frame layout (columns of R_grip):
-      col 0 (local X) = align_dir  ∥ long_axis
-      col 1 (local Y) = jaw_dir    ⊥ long_axis  ← jaw opening direction
-      col 2 (local Z) = grip_z     pointing down
-
-    Right-hand check: col0 × col1 = align_dir × jaw_dir = grip_z ✓
+    Piper 夹爪开合方向按本脚本约定是末端局部 Y 轴，所以局部 Y 轴要尽量
+    垂直于物体长轴；局部 Z 轴保持朝下，用来保证 top-down 抓取。
     """
     jaw_dir   = torch.linalg.cross(long_axis, grip_z)   # ⊥ long_axis, in XY plane
     jaw_dir   = jaw_dir / jaw_dir.norm().clamp(min=1e-6)
@@ -33,21 +30,33 @@ def _build_grasp_matrix(long_axis: torch.Tensor, grip_z: torch.Tensor) -> torch.
     return torch.stack([align_dir, jaw_dir, grip_z], dim=1)   # (3, 3)
 
 
-def compute_grasp_quat(obj_quat_w: torch.Tensor, device: str) -> torch.Tensor:
-    """Compute a top-down grasp quaternion for the object.
+def _yaw_only_from_default(default_quat: torch.Tensor, long_axis: torch.Tensor) -> torch.Tensor:
+    # 保持默认 top-down 的垂直轴不变，只绕世界 Z 轴调整 yaw。
+    # 这样末端“箭头/法向”始终像默认姿态一样垂直向下。
+    yaw = torch.atan2(long_axis[1], long_axis[0])
+    half = yaw * 0.5
+    yaw_quat = torch.stack([
+        torch.cos(half),
+        torch.zeros_like(half),
+        torch.zeros_like(half),
+        torch.sin(half),
+    ])
+    w1, x1, y1, z1 = yaw_quat
+    w2, x2, y2, z2 = default_quat
+    return torch.stack([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ])
 
-    Finds the object axis most aligned with the world XY-plane (the long axis),
-    builds a gripper frame where the jaw (local Y) is perpendicular to that axis,
-    then picks the candidate orientation closest to the default top-down pose.
 
-    Parameters
-    ----------
-    obj_quat_w : (4,) tensor, (w, x, y, z)
-    device     : torch device string
+def compute_grasp_quat(obj_quat_w: torch.Tensor, device: str, yaw_only: bool = False) -> torch.Tensor:
+    """计算物体对应的 top-down 抓取四元数。
 
-    Returns
-    -------
-    grasp_quat : (4,) tensor, (w, x, y, z)
+    先从物体姿态里找最接近桌面平面的轴作为“长轴”，再让夹爪开口方向和
+    这个长轴错开。`yaw_only=True` 时，只在默认垂直向下姿态上绕世界 Z 轴转，
+    避免末端法线/箭头变斜。
     """
     R_obj        = matrix_from_quat(obj_quat_w.unsqueeze(0)).squeeze(0)   # (3, 3)
     grip_z       = torch.tensor([0.0, 0.0, -1.0], device=device)
@@ -77,16 +86,15 @@ def compute_grasp_quat(obj_quat_w: torch.Tensor, device: str) -> torch.Tensor:
             best_cos  = cos_sim
             long_axis = cand
 
+    if yaw_only:
+        return _yaw_only_from_default(default_quat, long_axis)
+
     R_grip = _build_grasp_matrix(long_axis, grip_z)                  # (3, 3)
     return quat_from_matrix(R_grip.unsqueeze(0)).squeeze(0)           # (4,) w,x,y,z
 
 
 class PickPlaceStateMachine:
-    """Finite state machine that sequences pick-and-place for multiple objects.
-
-    States (in order): INIT → PRE_GRASP → REACH → CLOSE → LIFT →
-                       TRANSPORT → PLACE → OPEN → RETRACT → (next object or done)
-    """
+    """多物体抓取-放置状态机。"""
 
     def __init__(self, object_indices: list[int], device: str):
         self._obj_indices = object_indices
@@ -103,51 +111,44 @@ class PickPlaceStateMachine:
         self._grasp_quat_cache.clear()
 
     def set_grasp_quat(self, obj_idx: int, obj_quat_w: torch.Tensor) -> None:
-        """Pre-compute and cache the grasp quaternion for one object."""
-        self._grasp_quat_cache[obj_idx] = compute_grasp_quat(obj_quat_w, self._device)
+        """提前计算并缓存某个物体的抓取四元数。"""
+        yaw_only = OBJECT_YAW_ONLY_GRASP_QUAT.get(obj_idx, False)
+        self._grasp_quat_cache[obj_idx] = compute_grasp_quat(obj_quat_w, self._device, yaw_only=yaw_only)
+
+    def grasp_quat_for(self, obj_idx: int) -> torch.Tensor | None:
+        # 采集器用它在正式录制前先把末端摆到当前物体的抓取姿态。
+        return self._grasp_quat_cache.get(obj_idx)
 
     def tick(self, obj_pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, str]:
-        """Advance the state machine by one step.
+        """走一帧状态机，返回目标位置、目标姿态和夹爪命令。
 
-        Parameters
-        ----------
-        obj_pos : (3,) tensor — current object position in world frame
-
-        Returns
-        -------
-        ee_pos_des  : (3,) target EE position
-        ee_quat_des : (4,) target EE orientation (w,x,y,z)
-        gripper_cmd : "open" | "close"
+        现在不使用 ALIGN_DOWN 等待循环；如果某个阶段步数是 0，会直接跳过。
         """
         s = self.state
         d = self._device
 
-        # Freeze object position at start of PRE_GRASP to avoid drift during descent
-        if s == "PRE_GRASP" and self._count == 0:
+        # 跳过未启用的 0 步状态。比如 ALIGN_DOWN 默认 0 步，只有 obj1 配置后才生效。
+        while self._steps_for_state(s) <= 0:
+            self._advance_state()
+            s = self.state
+
+        # DESCEND_ALIGN 结束后缓存抓取 XY；后续 REACH/CLOSE/LIFT 使用同一个点，形成真正的直上直下。
+        if s == "REACH" and self._count == 0:
             self._cached_obj_pos = obj_pos.clone()
-        if s in ("REACH", "CLOSE") and self._cached_obj_pos is not None:
+        if s in ("REACH", "CLOSE", "LIFT") and self._cached_obj_pos is not None:
             obj_pos = self._cached_obj_pos
 
         ee_pos, gripper = self._get_target_pos_gripper(s, obj_pos, d)
         ee_quat         = self._get_target_quat(s, d)
 
         self._count += 1
-        if self._count >= STEPS[s]:
-            self._count = 0
-            if s == "RETRACT":
-                self._ptr          += 1
-                self._cached_obj_pos = None
-                if self._ptr >= len(self._obj_indices):
-                    self.done = True
-                    return ee_pos, ee_quat, gripper
-                self._state_idx = STATE_ORDER.index("PRE_GRASP")
-            else:
-                self._state_idx += 1
+        if self._count >= self._steps_for_state(s):
+            self._advance_state()
 
         return ee_pos, ee_quat, gripper
 
     # ------------------------------------------------------------------ #
-    # Properties
+    # 状态机属性
     # ------------------------------------------------------------------ #
 
     @property
@@ -158,35 +159,86 @@ class PickPlaceStateMachine:
     def current_object_key(self) -> str:
         return f"object_{self._obj_indices[self._ptr]}"
 
+    @property
+    def current_object_index(self) -> int:
+        # 当前正在抓取的物体编号。用它读取 config.py 里的分物体覆盖参数。
+        return self._obj_indices[min(self._ptr, len(self._obj_indices) - 1)]
+
     # ------------------------------------------------------------------ #
-    # Private helpers
+    # 内部辅助函数
     # ------------------------------------------------------------------ #
+
+    def _steps_for_state(self, state: str) -> int:
+        # 某个物体可以单独覆盖某些阶段的持续步数；未覆盖时使用全局 STEPS。
+        return OBJECT_STEPS.get(self.current_object_index, {}).get(state, STEPS[state])
+
+    def _advance_state(self) -> None:
+        # 推进到下一个状态；完成一个物体后，从下一个物体的 PRE_GRASP 开始。
+        self._count = 0
+        if self.state == "RETRACT":
+            self._ptr += 1
+            self._cached_obj_pos = None
+            if self._ptr >= len(self._obj_indices):
+                self.done = True
+                return
+            self._state_idx = STATE_ORDER.index("PRE_GRASP")
+        else:
+            self._state_idx += 1
 
     def _get_target_pos_gripper(
         self, s: str, obj_pos: torch.Tensor, d: str
     ) -> tuple[torch.Tensor, str]:
+        obj_idx = self.current_object_index
+        # 这些参数都支持按物体编号覆盖，方便单独调 obj1/obj2 而不影响 obj3。
+        grasp_z_offset = OBJECT_GRASP_Z_OFFSET.get(obj_idx, GRASP_Z_OFFSET)
+        grasp_dx, grasp_dy = OBJECT_GRASP_XY_OFFSET.get(obj_idx, (0.0, 0.0))
+        carry_z = OBJECT_CARRY_Z.get(obj_idx, CARRY_Z)
+        descend_align_z = OBJECT_DESCEND_ALIGN_Z.get(
+            obj_idx,
+            max(float(obj_pos[2] + PRE_GRASP_CLEARANCE), float(obj_pos[2] + grasp_z_offset + 0.08)),
+        )
+        place_height = OBJECT_PLACE_HEIGHT.get(obj_idx, PLACE_HEIGHT)
+        place_dx, place_dy = OBJECT_PLACE_XY_OFFSET.get(obj_idx, (0.0, 0.0))
+        place_x = BASKET_CENTER_X + place_dx
+        place_y = BASKET_CENTER_Y + place_dy
+
+        # 抓取中心来自物体 root_pos_w；这里叠加 per-object XY 偏移。
+        grasp_pos = obj_pos.clone()
+        grasp_pos[0] += grasp_dx
+        grasp_pos[1] += grasp_dy
+
         if s == "INIT":
             return torch.tensor([RETRACT_POS_X, RETRACT_POS_Y, CARRY_Z], device=d), "open"
         elif s == "PRE_GRASP":
-            p = obj_pos.clone(); p[2] = CARRY_Z
+            p = grasp_pos.clone(); p[2] = carry_z
+            return p, "open"
+        elif s == "DESCEND_ALIGN":
+            # 第一段下降：保持在物体上方的安全高度，允许 XY 继续靠近抓取点。
+            # 这一段主要给 IK 追 top-down 姿态留空间；真正锁 XY 的直下探从 REACH 开始。
+            p = grasp_pos.clone()
+            p[2] = descend_align_z
+            return p, "open"
+        elif s == "ALIGN_DOWN":
+            # 到物体上方后，原地保持一段时间，让末端姿态先稳定成 top-down，再开始下探。
+            p = grasp_pos.clone(); p[2] = carry_z
             return p, "open"
         elif s == "REACH":
-            p = obj_pos.clone(); p[2] += GRASP_Z_OFFSET
+            p = grasp_pos.clone(); p[2] += grasp_z_offset
             return p, "open"
         elif s == "CLOSE":
-            p = obj_pos.clone(); p[2] += GRASP_Z_OFFSET
+            p = grasp_pos.clone(); p[2] += grasp_z_offset
             return p, "close"
         elif s == "LIFT":
-            p = obj_pos.clone(); p[2] = CARRY_Z
+            p = grasp_pos.clone(); p[2] = carry_z
             return p, "close"
         elif s == "TRANSPORT":
-            return torch.tensor([BASKET_CENTER_X, BASKET_CENTER_Y, CARRY_Z], device=d), "close"
+            return torch.tensor([place_x, place_y, carry_z], device=d), "close"
         elif s == "PLACE":
-            return torch.tensor([BASKET_CENTER_X, BASKET_CENTER_Y, PLACE_HEIGHT], device=d), "close"
+            return torch.tensor([place_x, place_y, place_height], device=d), "close"
         elif s == "OPEN":
-            return torch.tensor([BASKET_CENTER_X, BASKET_CENTER_Y, PLACE_HEIGHT], device=d), "open"
+            return torch.tensor([place_x, place_y, place_height], device=d), "open"
         elif s == "LIFT_RETRACT":
-            return torch.tensor([BASKET_CENTER_X, BASKET_CENTER_Y, CARRY_Z], device=d), "open"
+            return torch.tensor([place_x, place_y, carry_z], device=d), "open"
         elif s == "RETRACT":
             return torch.tensor([RETRACT_POS_X, RETRACT_POS_Y, CARRY_Z], device=d), "open"
         else:
@@ -194,7 +246,15 @@ class PickPlaceStateMachine:
 
     def _get_target_quat(self, s: str, d: str) -> torch.Tensor:
         default_quat = torch.tensor(DEFAULT_PLACE_QUAT_W, dtype=torch.float32, device=d)
-        if s in ("REACH", "CLOSE", "LIFT"):
-            cur_idx = self._obj_indices[min(self._ptr, len(self._obj_indices) - 1)]
-            return self._grasp_quat_cache.get(cur_idx, default_quat)
+        # 有些物体不适合斜着插入。这里可强制指定阶段保持默认 top-down 姿态。
+        if s in OBJECT_FORCE_DEFAULT_QUAT_STATES.get(self.current_object_index, ()):
+            return default_quat
+
+        # 抓取前后的这些阶段都使用同一个抓取姿态。DESCEND_ALIGN 允许真实机械臂在安全高度追姿态；
+        # REACH 开始后主要做固定 XY 的垂直下探。
+        grasp_states = {"INIT", "PRE_GRASP", "DESCEND_ALIGN", "ALIGN_DOWN", "REACH", "CLOSE", "LIFT"}
+        if OBJECT_PRE_GRASP_ALIGN_QUAT.get(self.current_object_index, False):
+            grasp_states.add("PRE_GRASP")
+        if s in grasp_states:
+            return self._grasp_quat_cache.get(self.current_object_index, default_quat)
         return default_quat

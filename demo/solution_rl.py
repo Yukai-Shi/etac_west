@@ -12,7 +12,8 @@ class AlgSolution:
     )
 
     def __init__(self):
-        policy_path = os.path.dirname(os.path.abspath(__file__)) + '/policy.pt'
+        default_policy_path = os.path.dirname(os.path.abspath(__file__)) + '/policy.pt'
+        policy_path = os.environ.get("ATEC_POLICY_PATH", default_policy_path)
         self.device = 'cuda'
 
         self.policy = torch.jit.load(policy_path, map_location=self.device)
@@ -211,4 +212,3 @@ class AlgSolution:
         action_env = self._map_policy_action_to_env_action(action_train, action_dim)
         action_env = action_env.cpu().numpy().tolist()
         return {'action': action_env, 'giveup': False}
-

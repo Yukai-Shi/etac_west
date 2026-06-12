@@ -1,11 +1,3 @@
-## 1. Introduction
-
-The ATEC 2026 Simulation Challenge provides a standardized suite of robot simulation environments built on IsaacLab, designed to evaluate both locomotion and loco-manipulation capabilities. Participants may select one or multiple legged robot platforms to complete a set of representative tasks, including *Off-road Navigation*, *Tabletop Manipulation*, *Garbage Collection*, and *Obstacle Traversal*.  
-
-This repository includes simulation assets, task definitions, and reference scripts to support development, evaluation, and submission.
-
----
-
 ### 1.2 Robots and Sensors
 
 - **Robot platforms**
@@ -295,11 +287,3 @@ Notes:
 - Missing groups use the official default configuration.
 - If a robot does not have a requested action group, that group is ignored.
 - The joint names and joint order are inherited from the selected task and robot.
-
-## Contributors
-- **[CUHK Legged Robot Lab](https://cuhkleggedrobotlab.github.io/)**
-- **[曾兆阳](https://zengzhaoyang.com/)**
-- **[ATEC (Advanced Technology Exploration Community)](https://www.atecup.com)**
-
-## License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

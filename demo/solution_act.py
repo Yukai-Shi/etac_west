@@ -9,7 +9,8 @@ import os
 from typing import Any
 
 current_path = os.path.dirname(os.path.abspath(__file__))
-#sys.path.insert(0, current_path)
+if current_path not in sys.path:
+    sys.path.insert(0, current_path)
 
 from act.detr.backbone import build_backbone
 from act.detr.transformer import build_transformer
@@ -106,7 +107,8 @@ class AlgSolution:
     def __init__(self):
         self.device = 'cuda'
         #ckpt = torch.load('../atec_robot_model/baseline/act/policy.pt', map_location=self.device)
-        ckpt = torch.load(current_path + '/policy_act.pt', map_location=self.device)
+        policy_path = os.environ.get("ATEC_POLICY_PATH", current_path + '/policy_act.pt')
+        ckpt = torch.load(policy_path, map_location=self.device)
         norm_stats = ckpt["norm_stats"]
         state_dim  = norm_stats["state_mean"].shape[-1]
         act_dim    = norm_stats["action_mean"].shape[-1]

@@ -42,7 +42,8 @@ from atec_rl_lab.utils import CartesianController
 from task_e.config import (
     EE_BODY_NAME, ARM_JOINT_NAMES, GRIPPER_JOINT_NAMES,
     ACT_STIFFNESS, ACT_DAMPING, ACT_EFFORT_LIMIT, ACT_VEL_LIMIT,
-    CAM_H, CAM_W, CAM_POS, CAM_ROT,
+    IK_LAMBDA_VAL, IK_MAX_JOINT_DELTA,
+    CAM_H, CAM_W, CAM_POS, CAM_ROT, CAM_FOCAL_LENGTH, CAM_HORIZONTAL_APERTURE,
 )
 from task_e.collector import check_objects_in_basket, collect_one_demo
 
@@ -60,18 +61,22 @@ def build_env(pick_objects: list[int], need_camera: bool) -> ManagerBasedRLEnv:
         stiffness=ACT_STIFFNESS,
         damping=ACT_DAMPING,
     )
-    # if need_camera:
-    #     cfg.scene.video_cam = CameraCfg(
-    #         prim_path="{ENV_REGEX_NS}/video_cam",
-    #         update_period=0.0,
-    #         height=CAM_H, width=CAM_W,
-    #         data_types=["rgb"],
-    #         spawn=sim_utils.PinholeCameraCfg(
-    #             focal_length=24.0, focus_distance=400.0,
-    #             horizontal_aperture=20.955, clipping_range=(0.1, 100.0),
-    #         ),
-    #         offset=CameraCfg.OffsetCfg(pos=CAM_POS, rot=CAM_ROT, convention="world"),
-    #     )
+    if need_camera:
+        # 使用 config.py 里的自定义相机参数。之前这里是注释状态，
+        # 那时修改 CAM_POS/CAM_ROT/CAM_H/CAM_W 不一定会影响采集画面。
+        cfg.scene.video_cam = CameraCfg(
+            prim_path="{ENV_REGEX_NS}/video_cam",
+            update_period=0.0,
+            height=CAM_H, width=CAM_W,
+            data_types=["rgb", "depth"],
+            spawn=sim_utils.PinholeCameraCfg(
+                focal_length=CAM_FOCAL_LENGTH,
+                focus_distance=400.0,
+                horizontal_aperture=CAM_HORIZONTAL_APERTURE,
+                clipping_range=(0.1, 100.0),
+            ),
+            offset=CameraCfg.OffsetCfg(pos=CAM_POS, rot=CAM_ROT, convention="world"),
+        )
     return ManagerBasedRLEnv(cfg)
 
 
@@ -119,8 +124,8 @@ def main() -> None:
         arm_joint_names=ARM_JOINT_NAMES,
         num_envs=1, device=dev,
         command_type="pose",
-        lambda_val=0.05,
-        max_joint_delta=0.2,
+        lambda_val=IK_LAMBDA_VAL,
+        max_joint_delta=IK_MAX_JOINT_DELTA,
     )
     default_jpos = robot.data.default_joint_pos.clone()
 

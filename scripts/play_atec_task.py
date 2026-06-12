@@ -1,11 +1,18 @@
 # Created by skywoodsz on 2026/02/07.
 
 import argparse
+import importlib
+import importlib.util
 import os
+import sys
 import time
 import json
 
 from isaaclab.app import AppLauncher
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 # -----------------------------------------------------------------------------
 # CLI
@@ -18,6 +25,21 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument(
+    "--solution",
+    type=str,
+    default=None,
+    help=(
+        "Solution to load. Examples: act, rl, zero, solution_act, demo.solution_act, "
+        "or an explicit /path/to/solution.py file."
+    ),
+)
+parser.add_argument(
+    "--policy",
+    type=str,
+    default=None,
+    help="Policy/checkpoint path passed to the loaded solution through ATEC_POLICY_PATH.",
+)
 parser.add_argument("--real-time", action="store_true", default=False, help="Run in real-time, if possible.")
 parser.add_argument(
     "--debug",
@@ -34,6 +56,9 @@ args_cli = parser.parse_args()
 # If recording video, need cameras enabled in IsaacLab/Kit
 if args_cli.video:
     args_cli.enable_cameras = True
+
+if args_cli.policy is not None:
+    os.environ["ATEC_POLICY_PATH"] = os.path.abspath(os.path.expanduser(args_cli.policy))
 
 # -----------------------------------------------------------------------------
 # Launch Isaac Sim / Kit
@@ -55,7 +80,34 @@ from isaaclab_tasks.utils import parse_env_cfg
 from rl_utils import camera_follow
 from atec_rl_lab.tasks.task_base.action_base import apply_safe_action_spec
 
-from demo.solution import AlgSolution
+def _load_solution_class(solution_name: str | None):
+    aliases = {
+        "act": "solution_act",
+        "default": "solution",
+        "rl": "solution_rl",
+        "zero": "solution_zero",
+        "custom": "solution_custom_action",
+    }
+    if solution_name is None:
+        solution_name = "solution_act" if isinstance(args_cli.task, str) and args_cli.task.startswith("ATEC-TaskE") else "solution"
+    solution_name = aliases.get(solution_name, solution_name)
+
+    if solution_name.endswith(".py") or os.path.sep in solution_name:
+        module_path = os.path.abspath(solution_name)
+        spec = importlib.util.spec_from_file_location("loaded_solution", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load solution file: {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    else:
+        module_name = solution_name if "." in solution_name else f"demo.{solution_name}"
+        module = importlib.import_module(module_name)
+
+    return getattr(module, "AlgSolution")
+
+
+AlgSolution = _load_solution_class(args_cli.solution)
+
 solution = AlgSolution()
 
 def play() -> tuple[float, float]:
@@ -74,8 +126,8 @@ def play() -> tuple[float, float]:
     )
 
     # TODO: simulate getting action spec from jason string (e.g. from a file or network)
-    # action_spec = solution.get_action_spec() if hasattr(solution, "get_action_spec") else None
-    # action_spec_json = json.dumps(action_spec)
+    action_spec = solution.get_action_spec() if hasattr(solution, "get_action_spec") else None
+    action_spec_json = json.dumps(action_spec)
 
     # New Feature: apply safe action spec to env config (e.g. for scaling/clipping actions from your solution)
     env_cfg = apply_safe_action_spec(env_cfg, action_spec_json)
